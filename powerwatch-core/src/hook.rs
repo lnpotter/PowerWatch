@@ -5,6 +5,33 @@ pub enum HookError {
     SpawnFailed(String),
 }
 
+fn shell_process(shell: &str, flag: &str, command: &str) -> Command {
+    let mut process = Command::new(shell);
+    if !pass_verbatim(&mut process, shell, flag, command) {
+        process.arg(flag).arg(command);
+    }
+    process
+}
+
+#[cfg(windows)]
+fn pass_verbatim(process: &mut Command, shell: &str, flag: &str, command: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    if shell != "cmd" {
+        return false;
+    }
+    process
+        .raw_arg("/S")
+        .raw_arg(flag)
+        .raw_arg(format!("\"{command}\""));
+    true
+}
+
+#[cfg(not(windows))]
+fn pass_verbatim(_process: &mut Command, _shell: &str, _flag: &str, _command: &str) -> bool {
+    false
+}
+
 pub fn run_hook(command: &str) -> Result<(), HookError> {
     let (shell, flag) = if cfg!(windows) {
         ("cmd", "/C")
@@ -15,9 +42,7 @@ pub fn run_hook(command: &str) -> Result<(), HookError> {
 }
 
 fn run_hook_with_shell(shell: &str, flag: &str, command: &str) -> Result<(), HookError> {
-    let child = Command::new(shell)
-        .arg(flag)
-        .arg(command)
+    let child = shell_process(shell, flag, command)
         .spawn()
         .map_err(|e| HookError::SpawnFailed(e.to_string()))?;
 
@@ -49,8 +74,8 @@ mod tests {
 
     #[test]
     fn runs_a_real_command_and_its_effect_shows_up() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let path = file.path().to_path_buf();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hook-output.txt");
         let command = format!("echo hello > {}", path.display());
 
         run_hook(&command).unwrap();
@@ -60,6 +85,35 @@ mod tests {
             "hello",
             Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn a_quoted_path_with_spaces_reaches_the_shell_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder with spaces");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("out.txt");
+        let command = format!("echo hello > \"{}\"", path.display());
+
+        run_hook(&command).unwrap();
+
+        assert!(wait_for_file_content(
+            &path,
+            "hello",
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn the_command_is_passed_as_a_single_argument_after_the_flag_on_unix() {
+        if cfg!(windows) {
+            return;
+        }
+
+        let process = shell_process("sh", "-c", "echo 'a b' \"c d\"");
+        let args: Vec<_> = process.get_args().collect();
+
+        assert_eq!(args, ["-c", "echo 'a b' \"c d\""]);
     }
 
     #[test]
